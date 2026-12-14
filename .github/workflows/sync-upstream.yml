@@ -1,0 +1,55 @@
+name: Sync upstream main
+
+on:
+  schedule:
+    - cron: '17 20 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'yuu1111/isideload' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fast-forward the fork branch and open or update its PR
+        shell: bash
+        run: |
+          set -euo pipefail
+          fork='yuu1111/isideload'
+          upstream='nab138/isideload'
+          branch='sync-upstream-main'
+          destination="https://github.com/$fork.git"
+
+          git init --bare --quiet sync.git
+          cd sync.git
+          git fetch --no-tags "$destination" refs/heads/main:refs/check/base
+          git fetch --no-tags "https://github.com/$upstream.git" refs/heads/main:refs/check/upstream
+          tip=$(git rev-parse refs/check/upstream)
+          if git merge-base --is-ancestor "$tip" refs/check/base; then
+            echo "Already includes $upstream@$tip" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git merge-base refs/check/base "$tip" >/dev/null
+
+          # A normal push refuses diverged history, including a concurrent update.
+          git -c credential.helper= -c credential.helper='!gh auth git-credential' push "$destination" "$tip:refs/heads/$branch"
+
+          pr=$(gh api --method GET "repos/$fork/pulls" -f state=open -f base=main \
+            -f "head=yuu1111:$branch" --jq '.[0].html_url // empty')
+          if [[ -z "$pr" ]]; then
+            pr=$(gh api --method POST "repos/$fork/pulls" -f head="$branch" -f base=main \
+              -f title="Sync $upstream main" \
+              -f body='Review the upstream changes and use **Create a merge commit** to keep upstream ancestry. Do not squash or rebase. GitHub may suppress CI for token-generated events; verify the latest head manually if checks are missing.' \
+              --jq '.html_url')
+          fi
+          echo "$pr — $upstream@$tip" >> "$GITHUB_STEP_SUMMARY"

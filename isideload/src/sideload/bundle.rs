@@ -17,6 +17,7 @@ pub struct Bundle {
     pub bundle_dir: PathBuf,
 
     app_extensions: Vec<Bundle>,
+    test_bundles: Vec<Bundle>,
     frameworks: Vec<Bundle>,
     _libraries: Vec<String>,
 }
@@ -48,24 +49,42 @@ impl Bundle {
         // Load app extensions. NSExtension-style extensions live in PlugIns, while
         // ExtensionKit extensions (EXAppExtensionAttributes) live in Extensions.
         let mut app_extensions = Vec::new();
+        let mut test_bundles = Vec::new();
         for dir_name in ["PlugIns", "Extensions"] {
             let extensions_dir = bundle_path.join(dir_name);
             if isideload_vfs::fs::metadata(&extensions_dir).is_err() {
                 continue;
             }
-            app_extensions.extend(
-                isideload_vfs::fs::read_dir(&extensions_dir)
-                    .context(SideloadError::InvalidBundle(format!(
-                        "Failed to read {dir_name} directory"
-                    )))?
-                    .filter_map(|entry| entry.ok())
-                    .filter(|entry| {
-                        entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
-                            && isideload_vfs::fs::metadata(entry.path().join("Info.plist"))
-                                .is_ok()
-                    })
-                    .filter_map(|entry| Bundle::new(entry.path()).ok()),
-            );
+            let entries = isideload_vfs::fs::read_dir(&extensions_dir)
+                .context(SideloadError::InvalidBundle(format!(
+                    "Failed to read {dir_name} directory"
+                )))?
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
+                        && isideload_vfs::fs::metadata(entry.path().join("Info.plist")).is_ok()
+                })
+                .filter_map(|entry| Bundle::new(entry.path()).ok());
+            for bundle in entries {
+                // XCTest plug-ins are loaded by the runner, not provisioned as app extensions.
+                if dir_name == "PlugIns"
+                    && bundle
+                        .bundle_dir
+                        .extension()
+                        .is_some_and(|ext| ext == "xctest")
+                    && bundle
+                        .app_info
+                        .get("CFBundlePackageType")
+                        .and_then(Value::as_string)
+                        == Some("BNDL")
+                    && !bundle.app_info.contains_key("NSExtension")
+                    && !bundle.app_info.contains_key("EXAppExtensionAttributes")
+                {
+                    test_bundles.push(bundle);
+                } else {
+                    app_extensions.push(bundle);
+                }
+            }
         }
 
         // Load frameworks from Frameworks directory
@@ -93,6 +112,7 @@ impl Bundle {
             app_info,
             bundle_dir: bundle_path,
             app_extensions,
+            test_bundles,
             frameworks,
             _libraries: libraries,
         })
@@ -169,6 +189,7 @@ impl Bundle {
             app_info: Dictionary::new(),
             bundle_dir: dylib_path,
             app_extensions: Vec::new(),
+            test_bundles: Vec::new(),
             frameworks: Vec::new(),
             _libraries: Vec::new(),
         }
@@ -182,7 +203,7 @@ impl Bundle {
     }
 
     fn collect_nested_bundles_into(&self, bundles: &mut Vec<Bundle>) {
-        for bundle in &self.app_extensions {
+        for bundle in self.app_extensions.iter().chain(&self.test_bundles) {
             bundles.push(bundle.clone());
             bundle.collect_nested_bundles_into(bundles);
         }
